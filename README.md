@@ -53,6 +53,9 @@ python3 repos/kotl-linux/scripts/run-linux.py --gentoo --headless
 
 ## Verification
 
+The Gentoo Bash/glibc test and screenshot dimensions passed at 1920×1080,
+2560×1440 and 3840×2160. The retained-arena regression also passed.
+
 ```sh
 make -C repos/kotl-linux test-gentoo
 python3 repos/kotl-linux/scripts/run-linux.py --gentoo --test --screenshot /tmp/gentoo.png
