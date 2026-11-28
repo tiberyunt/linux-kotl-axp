@@ -1,0 +1,231 @@
+--- a/arch/alpha/Kconfig
++++ b/arch/alpha/Kconfig
+@@ -54,6 +54,16 @@
+ 	  now Hewlett-Packard.  The Alpha Linux project has a home page at
+ 	  <http://www.alphalinux.org/>.
+ 
++config ALPHA_KOTL_AXP
++	bool "Kotl AXP PAL-based platform"
++	depends on ALPHA_GENERIC && !SMP
++	select LIBFDT
++	help
++	  Kotl AXP platform devices with an OSF-compatible PAL service ABI.
++	  Keeps Alpha exception entry, context switching and 8 KiB MMU code.
++	  Requires the Kotl UEFI boot block and resident OSF/1 PAL image.
++	  Firmware HWRPB and SRM callbacks are not used.
++
+ config 64BIT
+ 	def_bool y
+ 
+--- a/arch/alpha/kernel/Makefile
++++ b/arch/alpha/kernel/Makefile
+@@ -90,3 +90,5 @@
+ obj-$(CONFIG_ALPHA_TITAN)	+= err_ev6.o err_titan.o
+ 
+ endif # GENERIC
++
++obj-$(CONFIG_ALPHA_KOTL_AXP) += kotl_axp_boot.o sys_kotl_axp.o
+--- a/arch/alpha/kernel/head.S
++++ b/arch/alpha/kernel/head.S
+@@ -23,6 +23,12 @@
+ 	.prologue 0
+ 	br	$27,1f
+ 1:	ldgp	$29,0($27)
++#ifdef CONFIG_ALPHA_KOTL_AXP
++	lda	$1,kotl_axp_boot_params
++	stq	$16,0($1)
++	lda	$16,1($31)
++	call_pal PAL_wrfen
++#endif
+ 	/* We need to get current_task_info loaded up...  */
+ 	lda	$8,init_thread_union
+ 	/* ... and find our stack ... */
+--- a/arch/alpha/kernel/setup.c
++++ b/arch/alpha/kernel/setup.c
+@@ -64,6 +64,10 @@
+ #include "pci_impl.h"
+ 
+ 
++#ifdef CONFIG_ALPHA_KOTL_AXP
++#include "kotl_axp.h"
++#endif
++
+ struct hwrpb_struct *hwrpb;
+ EXPORT_SYMBOL(hwrpb);
+ unsigned long srm_hae;
+@@ -290,6 +294,11 @@
+ 	unsigned long kernel_size;
+ 	unsigned long i;
+ 
++#ifdef CONFIG_ALPHA_KOTL_AXP
++	kotl_axp_setup_memory(kernel_end);
++	max_low_pfn = (kotl_axp.ram_base + kotl_axp.ram_size) >> PAGE_SHIFT;
++	return;
++#endif
+ 	/* Find free clusters, and init and free the bootmem accordingly.  */
+ 	memdesc = (struct memdesc_struct *)
+ 	  (hwrpb->mddt_offset + (unsigned long) hwrpb);
+@@ -369,6 +378,9 @@
+ 
+ int page_is_ram(unsigned long pfn)
+ {
++#ifdef CONFIG_ALPHA_KOTL_AXP
++	return kotl_axp_page_is_ram(pfn);
++#endif
+ 	struct memclust_struct * cluster;
+ 	struct memdesc_struct * memdesc;
+ 	unsigned long i;
+@@ -427,7 +439,12 @@
+ 	void *kernel_end = _end; /* end of kernel */
+ 	char *args = command_line;
+ 
++#ifdef CONFIG_ALPHA_KOTL_AXP
++	kotl_axp_prepare_boot();
++	vec = &kotl_axp_mv;
++#else
+ 	hwrpb = (struct hwrpb_struct*) __va(INIT_HWRPB->phys_addr);
++#endif
+ 	boot_cpuid = hard_smp_processor_id();
+ 
+         /*
+@@ -452,11 +469,11 @@
+ #ifndef alpha_using_srm
+ 	/* Assume that we've booted from SRM if we haven't booted from MILO.
+ 	   Detect the later by looking for "MILO" in the system serial nr.  */
+-	alpha_using_srm = !str_has_prefix((const char *)hwrpb->ssn, "MILO");
++	alpha_using_srm = !IS_ENABLED(CONFIG_ALPHA_KOTL_AXP) && !str_has_prefix((const char *)hwrpb->ssn, "MILO");
+ #endif
+ #ifndef alpha_using_qemu
+ 	/* Similarly, look for QEMU.  */
+-	alpha_using_qemu = strstr((const char *)hwrpb->ssn, "QEMU") != 0;
++	alpha_using_qemu = !IS_ENABLED(CONFIG_ALPHA_KOTL_AXP) && strstr((const char *)hwrpb->ssn, "QEMU") != 0;
+ #endif
+ 
+ 	/* If we are using SRM, we want to allow callbacks
+@@ -477,7 +494,7 @@
+ 	 */
+ 	while ((p = strsep(&args, " \t")) != NULL) {
+ 		if (!*p) continue;
+-		if (strncmp(p, "alpha_mv=", 9) == 0) {
++		if (!IS_ENABLED(CONFIG_ALPHA_KOTL_AXP) && strncmp(p, "alpha_mv=", 9) == 0) {
+ 			vec = get_sysvec_byname(p+9);
+ 			continue;
+ 		}
+@@ -565,7 +582,7 @@
+ 	       "on %s%s%s using machine vector %s from %s\n",
+ 	       type_name, (*var_name ? " variation " : ""),
+ 	       var_name, alpha_mv.vector_name,
+-	       (alpha_using_srm ? "SRM" : "MILO"));
++	       (IS_ENABLED(CONFIG_ALPHA_KOTL_AXP) ? "UEFI + device tree" : alpha_using_srm ? "SRM" : "MILO"));
+ 
+ 	printk("Major Options: "
+ #ifdef CONFIG_SMP
+@@ -609,7 +626,8 @@
+ 	memblock_set_bottom_up(true);
+ 
+ 	/* First guess at cpu cache sizes.  Do this before init_arch.  */
+-	determine_cpu_caches(cpu->type);
++	if (!IS_ENABLED(CONFIG_ALPHA_KOTL_AXP))
++		determine_cpu_caches(cpu->type);
+ 
+ 	/* Initialize the machine.  Usually has to do with setting up
+ 	   DMA windows and the like.  */
+@@ -617,7 +635,8 @@
+ 		alpha_mv.init_arch();
+ 
+ 	/* Reserve standard resources.  */
+-	reserve_std_resources();
++	if (!IS_ENABLED(CONFIG_ALPHA_KOTL_AXP))
++		reserve_std_resources();
+ 
+ 	/* 
+ 	 * Give us a default console.  TGA users will see nothing until
+@@ -910,6 +929,9 @@
+ 	     char **type_name, char **variation_name)
+ {
+ 	unsigned long member;
++	if (IS_ENABLED(CONFIG_ALPHA_KOTL_AXP) && type == 1000) {
++		*type_name = "Kotl AXP"; *variation_name = ""; return;
++	}
+ 
+ 	/* If not in the tables, make it UNKNOWN,
+ 	   else set type name to family */
+--- a/arch/alpha/kernel/time.c
++++ b/arch/alpha/kernel/time.c
+@@ -398,6 +398,11 @@
+ 	unsigned long cycle_freq, tolerance;
+ 	long diff;
+ 
++#ifdef CONFIG_ALPHA_KOTL_AXP
++	extern void kotl_axp_time_init(void);
++	kotl_axp_time_init();
++	return;
++#endif
+ 	if (alpha_using_qemu) {
+ 		clocksource_register_hz(&qemu_cs, NSEC_PER_SEC);
+ 		init_qemu_clockevent();
+--- a/arch/alpha/include/asm/setup.h
++++ b/arch/alpha/include/asm/setup.h
+@@ -14,7 +14,9 @@
+ /* Remove when official MILO sources have ELF support: */
+ #define BOOT_SIZE	(16*1024)
+ 
+-#ifdef CONFIG_ALPHA_LEGACY_START_ADDRESS
++#ifdef CONFIG_ALPHA_KOTL_AXP
++#define KERNEL_START_PHYS 0x104000000 /* EV9 DRAM + 64 MiB; UEFI loads ELF here */
++#elif defined(CONFIG_ALPHA_LEGACY_START_ADDRESS)
+ #define KERNEL_START_PHYS	0x300000 /* Old bootloaders hardcoded this.  */
+ #else
+ #define KERNEL_START_PHYS	0x1000000 /* required: Wildfire/Titan/Marvel */
+--- a/arch/alpha/kernel/vmlinux.lds.S
++++ b/arch/alpha/kernel/vmlinux.lds.S
+@@ -16,7 +16,9 @@
+ jiffies = jiffies_64;
+ SECTIONS
+ {
+-#ifdef CONFIG_ALPHA_LEGACY_START_ADDRESS
++#ifdef CONFIG_ALPHA_KOTL_AXP
++	. = START_ADDR;
++#elif defined(CONFIG_ALPHA_LEGACY_START_ADDRESS)
+ 	. = 0xfffffc0000310000;
+ #else
+ 	. = 0xfffffc0001010000;
+--- a/arch/alpha/mm/init.c
++++ b/arch/alpha/mm/init.c
+@@ -122,6 +122,23 @@
+ 	pmd_t *pmd;
+ 	void *two_pages;
+ 
++#ifdef CONFIG_ALPHA_KOTL_AXP
++	/* Only initialize the Alpha page tables and PCB. No SRM/CRB exists. */
++	switch_to_system_map();
++	/* Prepopulate the shared vmalloc PGD/PMD before any process PGDs exist. */
++	two_pages = (void *)PAGE_ALIGN((unsigned long)kernel_end);
++	kernel_end = two_pages + 2*PAGE_SIZE;
++	memset(two_pages, 0, 2*PAGE_SIZE);
++	pgd = pgd_offset_k(VMALLOC_START);
++	p4d = p4d_offset(pgd, VMALLOC_START);
++	pud = pud_offset(p4d, VMALLOC_START);
++	pud_set(pud, (pmd_t *)two_pages);
++	pmd = pmd_offset(pud, VMALLOC_START);
++	pmd_set(pmd, (pte_t *)(two_pages + PAGE_SIZE));
++	tbia();
++	callback_init_done = 1;
++	return kernel_end;
++#endif
+ 	/* Starting at the HWRPB, locate the CRB. */
+ 	crb = (struct crb_struct *)((char *)hwrpb + hwrpb->crb_offset);
+ 
+--- a/arch/alpha/include/asm/page.h
++++ b/arch/alpha/include/asm/page.h
+@@ -81,6 +81,10 @@
+ #define virt_to_page(kaddr)	pfn_to_page(__pa(kaddr) >> PAGE_SHIFT)
+ #define virt_addr_valid(kaddr)	pfn_valid((__pa(kaddr) >> PAGE_SHIFT))
+ 
++#ifdef CONFIG_ALPHA_KOTL_AXP
++/* Kotl RAM starts at 4 GiB; FLATMEM indexes relative to its first PFN. */
++#define ARCH_PFN_OFFSET (0x100000000UL >> PAGE_SHIFT)
++#endif
+ #include <asm-generic/memory_model.h>
+ #include <asm-generic/getorder.h>
+ 

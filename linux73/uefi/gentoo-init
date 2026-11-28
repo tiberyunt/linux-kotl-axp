@@ -1,0 +1,27 @@
+#!/bin/sh
+# RAM-backed live root from the supplied Gentoo Alpha ISO. No kernel disk DMA.
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+mkdir -p /etc
+/bin/busybox ln -sf /proc/mounts /etc/mtab
+mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+echo 'KOTL GENTOO INITRAMFS: starting the ISO userland on UEFI/DTB Linux'
+uname -a
+mkdir -p /live-state /newroot
+mount -t tmpfs tmpfs /live-state || exec /bin/sh
+mkdir -p /live-state/lower /live-state/upper /live-state/work
+mount -t squashfs -o loop,ro /image.squashfs /live-state/lower || exec /bin/sh
+mount -t overlay overlay -o lowerdir=/live-state/lower,upperdir=/live-state/upper,workdir=/live-state/work /newroot || exec /bin/sh
+mkdir -p /newroot/run/initramfs /newroot/dev /newroot/proc /newroot/sys
+mount --move /live-state /newroot/run/initramfs
+mount --move /dev /newroot/dev
+mount --move /proc /newroot/proc
+mount --move /sys /newroot/sys
+echo 'KOTL GENTOO ROOT READY'
+case " $(cat /newroot/proc/cmdline) " in
+    *' kotl.gentoo.shell=1 '*) exec /sbin/switch_root /newroot /bin/bash --login ;;
+    *) exec /sbin/switch_root /newroot /sbin/init ;;
+esac
+exec /bin/sh
